@@ -89,6 +89,22 @@ def test_human_override_is_not_lost_to_majority_vote_or_reference_replacement():
     assert transition.exec_chunk[-1, 0].item() == 9
 
 
+def test_human_override_replaces_reference_when_enabled():
+    replay = ReplayBuffer()
+    collector = RLTOnlineCollector(replay, 3, 2, replace_reference_on_intervention=True)
+    collector.start_episode(0)
+    feed(collector, 2, SOURCE_VLA)
+    collector.on_frame(torch.tensor([9.0, 10.0]), None, None, SOURCE_HUMAN, 1.0)
+    collector.flush_episode(True)
+    transition = replay.buffer[0]
+    assert transition.intervention.item() == 1
+    assert transition.source.item() == TRANSITION_SOURCE_HUMAN_OVERRIDE
+    # With the flag enabled the human-override chunk anchors the BC term on the
+    # executed actions instead of the VLA proposal.
+    assert torch.equal(transition.ref_chunk, transition.exec_chunk)
+    assert transition.exec_chunk[-1, 0].item() == 9
+
+
 def test_discarded_and_empty_episodes_do_not_enter_replay():
     replay = ReplayBuffer()
     collector = RLTOnlineCollector(replay, 3, 2)
