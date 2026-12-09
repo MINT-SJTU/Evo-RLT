@@ -201,6 +201,10 @@ class RLTRecordConfig:
     enable: bool = False
     # Store confirmed real-robot episodes as normalized chunk transitions.
     online_replay: bool = False
+    # On human intervention, replace the BC reference with the executed action
+    # (the human's correction) instead of the VLA proposal. Opt-in; mirrors
+    # build_bucket_cache.py's human_expert reference semantics.
+    replace_reference_on_intervention: bool = False
     critical_phase_toggle_key: str = "p"
     default_reset_mode: str = "full"
     # RLT deploy settings (used when enable=True)
@@ -664,7 +668,12 @@ def record(cfg: RecordConfig) -> LeRobotDataset:
                 raise ValueError("Online replay requires an RLT policy with replay observation encoding")
             from evo_rlt.adapters.lerobot.record.online_replay import RecordingOnlineReplay
 
-            online_replay = RecordingOnlineReplay(policy, preprocessor, dataset.root / "online_replay")
+            online_replay = RecordingOnlineReplay(
+                policy,
+                preprocessor,
+                dataset.root / "online_replay",
+                replace_reference_on_intervention=cfg.rlt.replace_reference_on_intervention,
+            )
 
         robot.connect()
         if teleop is not None:

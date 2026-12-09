@@ -38,7 +38,13 @@ def _encoder_fingerprint(rl_token: RLTokenModule) -> str:
 class RecordingOnlineReplay:
     """Bridge robot frames and confirmed outcomes to a persistent training cache."""
 
-    def __init__(self, policy, preprocessor, cache_dir: str | Path):
+    def __init__(
+        self,
+        policy,
+        preprocessor,
+        cache_dir: str | Path,
+        replace_reference_on_intervention: bool = False,
+    ):
         self.policy = policy
         self.preprocessor = preprocessor
         self.cache_dir = Path(cache_dir)
@@ -53,7 +59,10 @@ class RecordingOnlineReplay:
             else ReplayBuffer()
         )
         self.collector = RLTOnlineCollector(
-            self.buffer, policy.config.chunk_length, policy.config.action_dim
+            self.buffer,
+            policy.config.chunk_length,
+            policy.config.action_dim,
+            replace_reference_on_intervention=replace_reference_on_intervention,
         )
 
     def _validate_encoder(self, *, initialize: bool = False) -> None:

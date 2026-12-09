@@ -25,12 +25,19 @@ class RLTOnlineCollector:
     missing terminal rewards and discarded rerecords cannot be sampled.
     """
 
-    def __init__(self, replay_buffer: ReplayBuffer, chunk_length: int, action_dim: int):
+    def __init__(
+        self,
+        replay_buffer: ReplayBuffer,
+        chunk_length: int,
+        action_dim: int,
+        replace_reference_on_intervention: bool = False,
+    ):
         if chunk_length <= 0 or action_dim <= 0:
             raise ValueError("chunk_length and action_dim must be positive")
         self._buffer = replay_buffer
         self._C = chunk_length
         self._action_dim = action_dim
+        self._replace_reference_on_intervention = replace_reference_on_intervention
         self._active = False
         self._episode_id = -1
         self._frame_actions: list[torch.Tensor] = []
@@ -133,13 +140,25 @@ class RLTOnlineCollector:
             source = TRANSITION_SOURCE_RL_AUTONOMOUS
         else:
             source = TRANSITION_SOURCE_WARMUP_VLA
+
+        # Opt-in HG-DAgger semantics: on a human-override chunk, anchor the BC
+        # term on what was actually executed (the human's correction) instead of
+        # the VLA's proposal. Mirrors build_bucket_cache.py's human_expert mode.
+        # Padding steps (beyond `actual`) keep the VLA reference.
+        is_human_override = source == TRANSITION_SOURCE_HUMAN_OVERRIDE
+        if self._replace_reference_on_intervention and is_human_override:
+            ref_chunk = self._chunk_ref.clone()
+            ref_chunk[:actual] = exec_chunk[:actual].clone()
+        else:
+            ref_chunk = self._chunk_ref
+
         transition = ChunkTransition(
             state_vec=self._chunk_state,
             exec_chunk=exec_chunk,
-            ref_chunk=self._chunk_ref,
+            ref_chunk=ref_chunk,
             reward_seq=build_reward_seq(self._C, False, False, actual_steps=actual),
             next_state_vec=self._chunk_state,
-            next_ref_chunk=self._chunk_ref,
+            next_ref_chunk=ref_chunk,
             done=torch.tensor(0.0),
             intervention=torch.tensor(float(SOURCE_HUMAN in self._frame_sources)),
             actual_steps=torch.tensor(actual),
@@ -147,6 +166,10 @@ class RLTOnlineCollector:
             episode_id=torch.tensor(self._episode_id),
             is_critical=torch.tensor(self._chunk_is_critical),
         )
+        # The previous transition's next_ref_chunk was seeded with the raw VLA
+        # reference when this chunk began; point it at the replaced reference.
+        if self._replace_reference_on_intervention and is_human_override and self._transitions:
+            self._transitions[-1].next_ref_chunk = ref_chunk.clone()
         self._transitions.append(transition)
         self._frame_actions.clear()
         self._frame_sources.clear()
