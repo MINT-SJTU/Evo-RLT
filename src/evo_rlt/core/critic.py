@@ -38,7 +38,13 @@ class ChunkCritic(nn.Module):
 
 
 class TwinCritic(nn.Module):
-    """Twin Q-networks for TD3-style clipped double Q-learning."""
+    """Ensemble Q-networks for TD3-style clipped double Q-learning.
+
+    ``num_critics=2`` is the classic twin-critic baseline. ``num_critics>2``
+    turns it into a REDQ ensemble; ``min_q_subset`` implements the REDQ target
+    subset-min (sample a random ``num_sample``-subset and take the element-wise
+    minimum over that subset).
+    """
 
     def __init__(
         self,
@@ -49,24 +55,42 @@ class TwinCritic(nn.Module):
         activation: str = "relu",
         layer_norm: bool = False,
         residual: bool = False,
+        num_critics: int = 2,
     ):
         super().__init__()
-        self.q1 = ChunkCritic(
-            state_dim, chunk_dim, hidden_dim, num_layers,
-            activation=activation, layer_norm=layer_norm, residual=residual,
-        )
-        self.q2 = ChunkCritic(
-            state_dim, chunk_dim, hidden_dim, num_layers,
-            activation=activation, layer_norm=layer_norm, residual=residual,
+        self.num_critics = num_critics
+        self.qs = nn.ModuleList(
+            [
+                ChunkCritic(
+                    state_dim, chunk_dim, hidden_dim, num_layers,
+                    activation=activation, layer_norm=layer_norm, residual=residual,
+                )
+                for _ in range(num_critics)
+            ]
         )
 
     def forward(
         self, state_vec: torch.Tensor, action_flat: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Returns (q1, q2), each (B, 1)."""
-        return self.q1(state_vec, action_flat), self.q2(state_vec, action_flat)
+    ) -> list[torch.Tensor]:
+        """Returns a list of Q-values, each (B, 1)."""
+        return [q(state_vec, action_flat) for q in self.qs]
 
     def min_q(self, state_vec: torch.Tensor, action_flat: torch.Tensor) -> torch.Tensor:
-        """Element-wise minimum of twin Q-values, (B, 1)."""
-        q1, q2 = self.forward(state_vec, action_flat)
-        return torch.minimum(q1, q2)
+        """Element-wise minimum over ALL heads, (B, 1)."""
+        qs = self.forward(state_vec, action_flat)
+        return torch.stack(qs, dim=0).min(dim=0).values
+
+    def min_q_subset(
+        self, state_vec: torch.Tensor, action_flat: torch.Tensor, num_sample: int
+    ) -> torch.Tensor:
+        """Element-wise minimum over a random ``num_sample``-subset of heads.
+
+        REDQ target subset-min: sample |Z| of the E target heads and take their
+        minimum, rather than the min over all E. If ``num_sample`` >= the number
+        of heads, degenerates to ``min_q`` (all heads).
+        """
+        if num_sample >= self.num_critics:
+            return self.min_q(state_vec, action_flat)
+        idx = torch.randperm(self.num_critics, device=state_vec.device)[:num_sample]
+        qs = [self.qs[i](state_vec, action_flat) for i in idx.tolist()]
+        return torch.stack(qs, dim=0).min(dim=0).values
