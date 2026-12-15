@@ -46,6 +46,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--train-ratio", type=float, default=0.8)
     parser.add_argument("--val-ratio", type=float, default=0.1)
     parser.add_argument("--repo-id", default="rlt_demo")
+    parser.add_argument(
+        "--ref-replace",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="HG-DAgger reference replacement: overwrite the ref of human-intervention chunks "
+        "with the exec (human-executed) action (default on). --no-ref-replace keeps ref as VLA.",
+    )
     return parser.parse_args()
 
 
@@ -55,11 +62,13 @@ def _collect_intervention_array(dataset) -> torch.Tensor | None:
     if hf is None:
         return None
     cols = getattr(hf, "column_names", [])
-    key = "complementary_info.is_intervention"
-    if key not in cols:
-        return None
-    raw = hf[key]
-    return torch.tensor([float(v) for v in raw], dtype=torch.float32)
+    # Accept both column names: lerobot-rollout's top-level "intervention" and
+    # the legacy hg-dagger "complementary_info.is_intervention".
+    for key in ("intervention", "complementary_info.is_intervention"):
+        if key in cols:
+            raw = hf[key]
+            return torch.tensor([float(v) for v in raw], dtype=torch.float32)
+    return None
 
 
 def _dominant_is_human(interventions: torch.Tensor, start: int, length: int) -> bool:
@@ -193,10 +202,11 @@ def main() -> None:
                 elif args.bucket_mode == "rl_rollout":
                     start_frame = start_anchors[tr_idx]
                     if _dominant_is_human(interventions, start_frame, config.chunk_length):
-                        t.ref_chunk = t.exec_chunk.clone()
                         t.intervention = torch.tensor(1.0)
-                        replaced_flags[tr_idx] = True
-                        n_ref_replaced += 1
+                        if args.ref_replace:
+                            t.ref_chunk = t.exec_chunk.clone()
+                            replaced_flags[tr_idx] = True
+                            n_ref_replaced += 1
 
             # Second pass: propagate next_ref_chunk using the anchor map.
             anchor_to_idx = {a: i for i, a in enumerate(start_anchors)}

@@ -22,6 +22,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--model-path", default="lerobot/pi05_base")
     parser.add_argument("--transition-cache-dir", default=None, help="Directory containing chunk-transition cache files.")
     parser.add_argument("--demo-dataset-path", default=None, help="Raw demo dataset path. Required when no transition cache is provided.")
+    parser.add_argument("--prior-cache-dir", default=None, help="Prior (demo) transition-cache dir for symmetric sampling (training.symmetric_sampling).")
+    parser.add_argument("--online-cache-dir", default=None, help="Online (rollout) transition-cache dir for symmetric sampling (training.symmetric_sampling).")
     parser.add_argument("--config", default=None, help="Path to an RLT YAML config")
     parser.add_argument("--output-dir", default="outputs/rlt_actor_critic")
     parser.add_argument("--device", default="cuda")
@@ -146,14 +148,39 @@ def main() -> None:
     config = load_training_config(args.config)
     apply_overrides(config, args)
 
-    if args.transition_cache_dir is not None:
-        logger.info("Loading transition cache from %s", args.transition_cache_dir)
-        train_buffer, val_buffer = load_cached_replay_buffers(args.transition_cache_dir, config.replay.capacity)
+    # Build algorithm decoupled from buffers. Symmetric sampling uses cached
+    # transitions (prior/online are precomputed transition caches).
+    if args.transition_cache_dir is not None or config.training.symmetric_sampling:
         algorithm = create_algorithm_with_cached_transitions(config, args.rl_token_checkpoint, args.device)
     else:
         if args.demo_dataset_path is None:
             raise ValueError("--demo-dataset-path is required when --transition-cache-dir is not provided")
         algorithm = create_algorithm_with_pi05(config, args)
+
+    # Build buffers. Symmetric sampling mixes prior+online into one buffer.
+    if config.training.symmetric_sampling:
+        from evo_rlt.core.mix_dataset import build_mix_from_paths
+        from evo_rlt.adapters.lerobot.offline_dataset import load_transition_cache
+
+        if args.prior_cache_dir is None or args.online_cache_dir is None:
+            raise ValueError(
+                "training.symmetric_sampling=True requires --prior-cache-dir and --online-cache-dir"
+            )
+        ratio = config.training.symmetric_sampling_ratio
+        logger.info(
+            "Symmetric sampling prior=%.2f online=%.2f: prior=%s online=%s",
+            ratio, 1.0 - ratio, args.prior_cache_dir, args.online_cache_dir,
+        )
+        train_buffer = build_mix_from_paths(
+            {"prior": args.prior_cache_dir, "online": args.online_cache_dir},
+            {"prior": ratio, "online": 1.0 - ratio},
+            "train", config.replay.capacity,
+        )
+        val_buffer = load_transition_cache(args.online_cache_dir, "val", config.replay.capacity)
+    elif args.transition_cache_dir is not None:
+        logger.info("Loading transition cache from %s", args.transition_cache_dir)
+        train_buffer, val_buffer = load_cached_replay_buffers(args.transition_cache_dir, config.replay.capacity)
+    else:
         train_buffer, val_buffer = build_live_replay_buffers(algorithm.policy, args, config)
 
     logger.info("Train transitions: %d, Val transitions: %d", len(train_buffer), len(val_buffer))

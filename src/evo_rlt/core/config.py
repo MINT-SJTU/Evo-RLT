@@ -78,6 +78,13 @@ class TrainingConfig:
     # sample the bootstrap next-action from it (deterministic mean); False keeps
     # the Evo-RLT baseline (online actor bootstrap).
     use_target_actor: bool = False
+    # Symmetric sampling: when True, the training loop samples from
+    # a WeightedMixReplayBuffer over prior (demo) and online (rollout) buckets
+    # (the caller must supply both --prior-cache-dir and --online-cache-dir);
+    # False keeps the single-buffer path. The prior share is controlled by
+    # symmetric_sampling_ratio (default 0.5 = 50/50; 0.25 = 25/75 online-leaning).
+    symmetric_sampling: bool = False
+    symmetric_sampling_ratio: float = 0.5
 
 
 @dataclass
