@@ -41,6 +41,18 @@ class CriticConfig:
     activation: str = "relu"
     layer_norm: bool = False
     residual: bool = False
+    # REDQ ensemble: num_critics=2 is the classic twin-Q baseline; >2 turns the
+    # critic into an E-head ensemble. Defaults preserve the original twin-Q.
+    num_critics: int = 2
+    # REDQ target subset-min: fraction of heads randomly sampled for the target
+    # min. 1.0 = min over all heads (baseline); 0.4 = sample |Z| heads (REDQ).
+    redq_sample_ratio: float = 1.0
+
+    def __post_init__(self):
+        if self.num_critics < 2:
+            raise ValueError(f"critic.num_critics must be >= 2 (twin-Q baseline), got {self.num_critics}")
+        if not (0.0 < self.redq_sample_ratio <= 1.0):
+            raise ValueError(f"critic.redq_sample_ratio must be in (0, 1], got {self.redq_sample_ratio}")
 
 
 @dataclass
@@ -62,6 +74,23 @@ class TrainingConfig:
     batch_size: int = 256
     utd_ratio: int = 5
     actor_update_interval: int = 2
+    # TD3-style target actor: when True, add a soft-updated target_actor and
+    # sample the bootstrap next-action from it (deterministic mean); False keeps
+    # the Evo-RLT baseline (online actor bootstrap).
+    use_target_actor: bool = False
+    # Symmetric sampling: when True, the training loop samples from
+    # a WeightedMixReplayBuffer over prior (demo) and online (rollout) buckets
+    # (the caller must supply both --prior-cache-dir and --online-cache-dir);
+    # False keeps the single-buffer path. The prior share is controlled by
+    # symmetric_sampling_ratio (default 0.5 = 50/50; 0.25 = 25/75 online-leaning).
+    symmetric_sampling: bool = False
+    symmetric_sampling_ratio: float = 0.5
+
+    def __post_init__(self):
+        if not (0.0 <= self.symmetric_sampling_ratio <= 1.0):
+            raise ValueError(
+                f"training.symmetric_sampling_ratio must be in [0, 1], got {self.symmetric_sampling_ratio}"
+            )
 
 
 @dataclass
