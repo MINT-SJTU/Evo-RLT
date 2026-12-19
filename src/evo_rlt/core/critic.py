@@ -69,6 +69,23 @@ class TwinCritic(nn.Module):
             ]
         )
 
+    def load_state_dict(self, state_dict, *args, **kwargs):
+        """Remap legacy ``q1.*``/``q2.*`` keys to ``qs.0.*``/``qs.1.*`` before loading.
+
+        Keeps pre-REDQ twin-Q checkpoints (and the ``critic.q1.*`` safetensors
+        saved by the lerobot ``RLTAC`` policy) loadable under the ``ModuleList``
+        ensemble layout introduced by ``num_critics``.
+        """
+        remapped = {}
+        for key, value in state_dict.items():
+            if key.startswith("q1."):
+                remapped["qs.0." + key[len("q1."):]] = value
+            elif key.startswith("q2."):
+                remapped["qs.1." + key[len("q2."):]] = value
+            else:
+                remapped[key] = value
+        return super().load_state_dict(remapped, *args, **kwargs)
+
     def forward(
         self, state_vec: torch.Tensor, action_flat: torch.Tensor
     ) -> list[torch.Tensor]:

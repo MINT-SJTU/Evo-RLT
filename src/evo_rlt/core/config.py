@@ -86,6 +86,12 @@ class TrainingConfig:
     symmetric_sampling: bool = False
     symmetric_sampling_ratio: float = 0.5
 
+    def __post_init__(self):
+        if not (0.0 <= self.symmetric_sampling_ratio <= 1.0):
+            raise ValueError(
+                f"training.symmetric_sampling_ratio must be in [0, 1], got {self.symmetric_sampling_ratio}"
+            )
+
 
 @dataclass
 class ReplayConfig:

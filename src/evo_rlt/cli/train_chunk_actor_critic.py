@@ -28,6 +28,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output-dir", default="outputs/rlt_actor_critic")
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--rl-token-checkpoint", default=None, help="RL token checkpoint to initialize the policy encoder.")
+    parser.add_argument("--resume-checkpoint", default=None, help="Path to an rl_checkpoint.pt to resume offline RL training from.")
     parser.add_argument("--gradient-steps", type=int, default=None)
     parser.add_argument("--eval-every", type=int, default=None)
     parser.add_argument("--save-every", type=int, default=None)
@@ -205,6 +206,7 @@ def main() -> None:
         actor_optimizer=actor_optimizer,
         critic_optimizer=critic_optimizer,
         save_dir=args.output_dir,
+        resume_checkpoint=args.resume_checkpoint,
     )
     elapsed = time.time() - start_time
     logger.info(

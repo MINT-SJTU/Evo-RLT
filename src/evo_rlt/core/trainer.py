@@ -290,9 +290,34 @@ def _save_rl_checkpoint(
         "critic_losses": metrics.critic_losses,
         "actor_losses": metrics.actor_losses,
     }
+    if algorithm.target_actor is not None:
+        ckpt["target_actor_state_dict"] = algorithm.target_actor.state_dict()
     ckpt["metadata"] = _build_rl_checkpoint_metadata(algorithm.config, metadata)
     torch.save(ckpt, path / "rl_checkpoint.pt")
     logger.info("RL checkpoint saved at step %d to %s", step, save_dir)
+
+
+def _load_rl_checkpoint(
+    algorithm: RLTAlgorithm,
+    actor_opt: torch.optim.Optimizer,
+    critic_opt: torch.optim.Optimizer,
+    ckpt_path: str,
+) -> int:
+    """Restore actor/critic/target networks (incl. target actor) and optimizers.
+
+    Symmetric to :func:`_save_rl_checkpoint`; used to resume offline RL training.
+    Returns the saved step.
+    """
+    device = next(algorithm.parameters()).device
+    ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
+    algorithm.policy.actor.load_state_dict(ckpt["actor_state_dict"])
+    algorithm.critic.load_state_dict(ckpt["critic_state_dict"])
+    algorithm.target_critic.load_state_dict(ckpt["target_critic_state_dict"])
+    if algorithm.target_actor is not None and "target_actor_state_dict" in ckpt:
+        algorithm.target_actor.load_state_dict(ckpt["target_actor_state_dict"])
+    actor_opt.load_state_dict(ckpt["actor_optimizer"])
+    critic_opt.load_state_dict(ckpt["critic_optimizer"])
+    return int(ckpt.get("step", 0))
 
 
 def _batch_to_device(batch: dict[str, torch.Tensor], device: torch.device) -> dict[str, torch.Tensor]:
@@ -309,6 +334,7 @@ def offline_rl_loop(
     critic_optimizer: torch.optim.Optimizer | None = None,
     save_dir: str | None = None,
     metadata: dict | None = None,
+    resume_checkpoint: str | None = None,
 ) -> TrainingMetrics:
     """Offline RL training loop: gradient steps on a fixed replay buffer."""
     if actor_optimizer is None:
@@ -327,6 +353,10 @@ def offline_rl_loop(
     batch_size = config.training.batch_size
     critic_update_count = 0
     device = next(algorithm.parameters()).device
+
+    if resume_checkpoint is not None:
+        resume_step = _load_rl_checkpoint(algorithm, actor_optimizer, critic_optimizer, resume_checkpoint)
+        logger.info("Resumed from %s at step %d", resume_checkpoint, resume_step)
 
     algorithm.train()
     # `num_gradient_steps` is outer steps; total gradient updates = utd * num_gradient_steps.
@@ -353,7 +383,12 @@ def offline_rl_loop(
         if val_buffer is not None and step % off_cfg.eval_every == 0:
             val_batch = _batch_to_device(val_buffer.sample(batch_size), device)
             with torch.no_grad():
-                val_c = critic_loss(algorithm.critic, algorithm.target_critic, algorithm.policy.actor, val_batch, gamma, C)
+                val_c = critic_loss(
+                    algorithm.critic, algorithm.target_critic, algorithm.policy.actor,
+                    val_batch, gamma, C,
+                    target_actor=algorithm.target_actor,
+                    num_sample=algorithm._redq_num_sample(),
+                )
             logger.info("Step %d  val_critic=%.4f", step, val_c.item())
 
         if save_dir and step % off_cfg.save_every == 0:

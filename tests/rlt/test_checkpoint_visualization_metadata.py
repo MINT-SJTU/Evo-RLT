@@ -95,7 +95,7 @@ def test_load_critic_from_ckpt_uses_checkpoint_metadata_activation():
     }
 
     loaded = load_critic_from_ckpt(ckpt, cfg, state_dim, chunk_dim, "cpu")
-    assert loaded.q1.net.blocks[0][1].__class__.__name__ == "SiLU"
+    assert loaded.qs[0].net.blocks[0][1].__class__.__name__ == "SiLU"
 
 
 def test_normalize_proprio_matches_training_range():
