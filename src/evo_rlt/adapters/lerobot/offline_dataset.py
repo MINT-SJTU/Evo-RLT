@@ -222,7 +222,7 @@ def build_transition_replay_buffer(
 ) -> ReplayBuffer:
     """Build a replay buffer from a raw demo dataset.
 
-    Iterates per-episode to correctly handle episode boundaries (done flags).
+    Episode boundaries set done flags. Recorded episode_success labels determine terminal rewards.
 
     Args:
         policy: RLTPolicy (frozen VLA + RL token encoder).
@@ -272,6 +272,7 @@ def build_transition_replay_buffer(
             device=device,
             episode_id=ep_id,
             stride=off_cfg.frame_stride,
+            episode_success=dataset.get_episode_success(ep_id),
         )
         for t in transitions:
             buf.add(t)
