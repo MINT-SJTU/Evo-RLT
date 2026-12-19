@@ -10,7 +10,7 @@ import torch.nn.functional as F
 from evo_rlt.core.algorithm import RLTAlgorithm
 from evo_rlt.core.collector import Environment, execute_chunk
 from evo_rlt.core.config import RLTConfig
-from evo_rlt.core.interfaces import EXEC_CHUNK_FLAT, REF_CHUNK_FLAT, STATE_VEC
+from evo_rlt.core.interfaces import ACTUAL_STEPS, EXEC_CHUNK_FLAT, REF_CHUNK_FLAT, STATE_VEC
 from evo_rlt.core.losses import critic_loss
 from evo_rlt.core.replay_buffer import ReplayBuffer
 from evo_rlt.core.utils import flatten_chunk
@@ -122,37 +122,45 @@ def evaluate_offline(
 
     Computes action quality metrics (MSE vs expert/reference), Q-value
     diagnostics, and critic TD error on validation data.
+    Expert MSEs average over executed action elements across all batches.
     """
     algorithm.eval()
     policy = algorithm.policy
 
-    total_expert_mse = 0.0
+    expert_squared_error = 0.0
+    executed_elements = 0
     total_ref_mse = 0.0
-    total_ref_dropped_mse = 0.0
+    ref_dropped_squared_error = 0.0
     total_q_policy = 0.0
     total_q_expert = 0.0
     total_td_error = 0.0
 
     device = next(algorithm.parameters()).device
+    step_indices = torch.arange(config.chunk_length, device=device)
 
     for _ in range(num_batches):
         batch = val_buffer.sample(config.training.batch_size)
-        state_vec = batch[STATE_VEC].to(device)
-        exec_chunk_flat = batch[EXEC_CHUNK_FLAT].to(device)
-        ref_chunk_flat = batch[REF_CHUNK_FLAT].to(device)
+        batch_on_device = {k: v.to(device) for k, v in batch.items()}
+        state_vec = batch_on_device[STATE_VEC]
+        exec_chunk_flat = batch_on_device[EXEC_CHUNK_FLAT]
+        ref_chunk_flat = batch_on_device[REF_CHUNK_FLAT]
 
         with torch.no_grad():
             mu, _ = policy.actor.forward(state_vec, ref_chunk_flat)
             mu_dropped, _ = policy.actor.forward(state_vec, torch.zeros_like(ref_chunk_flat))
 
-            total_expert_mse += F.mse_loss(mu, exec_chunk_flat).item()
+            # A truncated chunk has a full reference but only a prefix of executed actions.
+            valid_steps = step_indices < batch_on_device[ACTUAL_STEPS].unsqueeze(1)
+            valid = valid_steps.repeat_interleave(config.action_dim, dim=1)
+            expert = exec_chunk_flat[valid]
+            executed_elements += expert.numel()
+            expert_squared_error += F.mse_loss(mu[valid], expert, reduction="sum").item()
+            ref_dropped_squared_error += F.mse_loss(mu_dropped[valid], expert, reduction="sum").item()
             total_ref_mse += F.mse_loss(mu, ref_chunk_flat).item()
-            total_ref_dropped_mse += F.mse_loss(mu_dropped, exec_chunk_flat).item()
 
             total_q_policy += algorithm.critic.min_q(state_vec, mu).mean().item()
             total_q_expert += algorithm.critic.min_q(state_vec, exec_chunk_flat).mean().item()
 
-            batch_on_device = {k: v.to(device) for k, v in batch.items()}
             td_err = critic_loss(
                 algorithm.critic, algorithm.target_critic, policy.actor,
                 batch_on_device, config.training.gamma, config.chunk_length,
@@ -161,9 +169,9 @@ def evaluate_offline(
 
     n = max(num_batches, 1)
     return OfflineEvalMetrics(
-        expert_action_mse=total_expert_mse / n,
+        expert_action_mse=expert_squared_error / max(executed_elements, 1),
         ref_action_mse=total_ref_mse / n,
-        ref_dropped_mse=total_ref_dropped_mse / n,
+        ref_dropped_mse=ref_dropped_squared_error / max(executed_elements, 1),
         mean_q_policy=total_q_policy / n,
         mean_q_expert=total_q_expert / n,
         q_gap=(total_q_policy - total_q_expert) / n,
