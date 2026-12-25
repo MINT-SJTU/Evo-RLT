@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+from unittest.mock import patch
+
 import pytest
 import torch
 from torch.utils.data import DataLoader, Dataset
 
+from evo_rlt.adapters.lerobot import offline_dataset
 from evo_rlt.adapters.lerobot.demo_loader import rlt_demo_collate
+from evo_rlt.core.config import RLTConfig
 from evo_rlt.core.interfaces import ChunkTransition
 from evo_rlt.adapters.lerobot.offline_dataset import (
     build_overlap_frame_indices,
@@ -291,3 +295,24 @@ def test_build_transitions_from_demos_terminal_success_rewards_last_step():
     transitions = _build_demo_transitions_for_episode_success(episode_success=True)
     assert transitions[-1].done.item() == 1.0
     assert torch.equal(transitions[-1].reward_seq, torch.tensor([0.0, 0.0, 1.0]))
+
+
+def test_raw_replay_uses_recorded_episode_outcomes():
+    class LabeledDemos(_DemoBatchDataset):
+        def get_episode_success(self, episode_idx):
+            return {1: True, 2: False}[episode_idx]
+
+    dataset = LabeledDemos(num_frames=18, chunk_length=4, proprio_dim=4, action_dim=2)
+    config = RLTConfig(chunk_length=4, vla_horizon=4, proprio_dim=4, action_dim=2)
+    with (
+        patch.object(offline_dataset, "RLTDemoDataset", return_value=dataset),
+        patch.object(offline_dataset, "_episode_frame_range", side_effect=[(6, 12), (12, 18)]),
+    ):
+        replay = offline_dataset.build_transition_replay_buffer(
+            _FakePolicy(chunk_length=4, action_dim=2), "unused", config, episode_ids=[1, 2],
+        )
+
+    terminals = [t for t in replay.buffer if t.done.item()]
+    assert [t.episode_id.item() for t in terminals] == [1, 2]
+    assert terminals[0].reward_seq.tolist() == [0.0, 0.0, 0.0, 1.0]
+    assert terminals[1].reward_seq.sum().item() == 0.0
