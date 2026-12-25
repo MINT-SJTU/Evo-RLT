@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import torch
+import torch.nn as nn
 
 from evo_rlt.core.algorithm import RLTAlgorithm
 from evo_rlt.core.critic import TwinCritic
@@ -56,24 +57,64 @@ def test_target_actor_soft_update_tracks_online_actor():
         assert torch.allclose(v, expected, atol=1e-6), f"target_actor param {k} not soft-updated"
 
 
+def _to_legacy_keys(state_dict: dict, prefix: str = "") -> dict:
+    """Rewrite ``qs.0.*``/``qs.1.*`` keys to pre-REDQ ``q1.*``/``q2.*`` layout."""
+    legacy_sd = {}
+    for k, v in state_dict.items():
+        if k.startswith("qs.0."):
+            legacy_sd[prefix + "q1." + k[len("qs.0."):]] = v
+        elif k.startswith("qs.1."):
+            legacy_sd[prefix + "q2." + k[len("qs.1."):]] = v
+        else:
+            legacy_sd[k] = v
+    return legacy_sd
+
+
 def test_legacy_q1_q2_checkpoint_loads_into_modulelist():
     """A pre-REDQ checkpoint stores keys as q1.* / q2.* (fixed twin-Q layout).
 
-    load_state_dict(..., strict=True) must succeed via the _load_from_state_dict
-    remap hook, and the loaded weights must match the original twin-Q critic.
+    load_state_dict(..., strict=True) must succeed via the load_state_dict
+    pre-hook remap, and the loaded weights must match the original twin-Q critic.
     """
     twin = _make_critic(num_critics=2)
-    legacy_sd = {}
-    for k, v in twin.state_dict().items():
-        if k.startswith("qs.0."):
-            legacy_sd["q1." + k[len("qs.0."):]] = v
-        elif k.startswith("qs.1."):
-            legacy_sd["q2." + k[len("qs.1."):]] = v
-        else:
-            legacy_sd[k] = v
+    legacy_sd = _to_legacy_keys(twin.state_dict())
 
     loaded = _make_critic(num_critics=2)
     loaded.load_state_dict(legacy_sd, strict=True)
 
     for (n1, p1), (n2, p2) in zip(twin.named_parameters(), loaded.named_parameters()):
         assert torch.allclose(p1, p2), f"param mismatch: {n1} vs {n2}"
+
+
+def test_legacy_q1_q2_checkpoint_loads_as_nested_submodule():
+    """Legacy ``critic.q1.*`` / ``target_critic.q1.*`` keys must also load when
+    the critic is a submodule loaded through a parent module (the path taken by
+    ``ChunkACPolicy`` loading older lerobot ``rlt_ac`` safetensors), where the
+    child's ``load_state_dict`` override would never be called.
+    """
+
+    class _PolicyLike(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.critic = _make_critic(num_critics=2)
+            self.target_critic = _make_critic(num_critics=2)
+
+    source = _PolicyLike()
+    legacy_sd = {}
+    legacy_sd.update(_to_legacy_keys(source.critic.state_dict(), prefix="critic."))
+    legacy_sd.update(
+        _to_legacy_keys(source.target_critic.state_dict(), prefix="target_critic.")
+    )
+
+    loaded = _PolicyLike()
+    # Replace weights so a no-op load would be caught.
+    for p in loaded.parameters():
+        p.data.zero_()
+    loaded.load_state_dict(legacy_sd, strict=True)
+
+    for attr in ("critic", "target_critic"):
+        for (n1, p1), (n2, p2) in zip(
+            getattr(source, attr).named_parameters(),
+            getattr(loaded, attr).named_parameters(),
+        ):
+            assert torch.allclose(p1, p2), f"param mismatch: {attr}.{n1} vs {attr}.{n2}"
