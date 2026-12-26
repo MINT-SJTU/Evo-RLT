@@ -316,6 +316,11 @@ def infer_critic_architecture(critic_state_dict: dict) -> dict:
     }
 
 
+_CRITIC_ARCH_KEYS = (
+    "hidden_dim", "num_layers", "activation", "layer_norm", "residual", "num_critics",
+)
+
+
 def load_critic_from_ckpt(ac_ckpt: dict, config, state_dim: int, chunk_dim: int, device: str):
     """Create TwinCritic from AC checkpoint dict and load weights."""
     from evo_rlt.core.critic import TwinCritic
@@ -327,6 +332,9 @@ def load_critic_from_ckpt(ac_ckpt: dict, config, state_dim: int, chunk_dim: int,
         arch["activation"] = getattr(config.critic, "activation", arch["activation"])
         arch["layer_norm"] = getattr(config.critic, "layer_norm", arch["layer_norm"])
         arch["residual"] = getattr(config.critic, "residual", arch["residual"])
+    # Checkpoint metadata stores the full CriticConfig (incl. lr and
+    # redq_sample_ratio); keep only the kwargs TwinCritic.__init__ accepts.
+    arch = {k: v for k, v in arch.items() if k in _CRITIC_ARCH_KEYS}
     critic = TwinCritic(state_dim=state_dim, chunk_dim=chunk_dim, **arch)
     critic.load_state_dict(ac_ckpt["critic_state_dict"])
     return critic.to(device).eval()

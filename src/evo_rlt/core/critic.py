@@ -104,6 +104,11 @@ class TwinCritic(nn.Module):
         qs = self.forward(state_vec, action_flat)
         return torch.stack(qs, dim=0).min(dim=0).values
 
+    def mean_q(self, state_vec: torch.Tensor, action_flat: torch.Tensor) -> torch.Tensor:
+        """Element-wise mean over ALL heads, (B, 1)."""
+        qs = self.forward(state_vec, action_flat)
+        return torch.stack(qs, dim=0).mean(dim=0)
+
     def min_q_subset(
         self, state_vec: torch.Tensor, action_flat: torch.Tensor, num_sample: int
     ) -> torch.Tensor:

@@ -6,10 +6,11 @@ from pathlib import Path
 
 import torch
 
+from evo_rlt.core.algorithm import RLTAlgorithm
 from evo_rlt.core.config import RLTConfig
 from evo_rlt.core.critic import TwinCritic
 from evo_rlt.core.trainer import offline_rl_loop
-from tests.rlt.helpers import fill_buffer, make_test_algorithm
+from tests.rlt.helpers import CHUNK_DIM, STATE_DIM, fill_buffer, make_test_algorithm
 
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
@@ -96,6 +97,32 @@ def test_load_critic_from_ckpt_uses_checkpoint_metadata_activation():
 
     loaded = load_critic_from_ckpt(ckpt, cfg, state_dim, chunk_dim, "cpu")
     assert loaded.qs[0].net.blocks[0][1].__class__.__name__ == "SiLU"
+
+
+def test_load_critic_from_ckpt_round_trips_saved_rl_checkpoint(tmp_path):
+    """_save_rl_checkpoint stores the full CriticConfig (incl. lr and
+    redq_sample_ratio) under metadata["critic"]; load_critic_from_ckpt must
+    tolerate the extra keys and rebuild the exact critic."""
+    algorithm, cfg = make_test_algorithm(num_gradient_steps=1)
+    cfg.critic.num_critics = 3
+    cfg.critic.redq_sample_ratio = 0.5
+    cfg.critic.layer_norm = True
+    algorithm = RLTAlgorithm(algorithm.policy, cfg)
+    algorithm.policy.freeze_vla()
+    algorithm.policy.freeze_rl_token_encoder()
+
+    offline_rl_loop(algorithm, cfg, fill_buffer(), save_dir=str(tmp_path), metadata={"tag": "round-trip"})
+
+    ckpt = torch.load(tmp_path / "rl_checkpoint.pt", map_location="cpu", weights_only=False)
+    assert "lr" in ckpt["metadata"]["critic"]
+    assert "redq_sample_ratio" in ckpt["metadata"]["critic"]
+
+    loaded = load_critic_from_ckpt(ckpt, cfg, STATE_DIM, CHUNK_DIM, "cpu")
+    assert loaded.num_critics == 3
+    for (n1, p1), (n2, p2) in zip(
+        algorithm.critic.named_parameters(), loaded.named_parameters()
+    ):
+        assert torch.allclose(p1, p2), f"param mismatch: {n1} vs {n2}"
 
 
 def test_normalize_proprio_matches_training_range():

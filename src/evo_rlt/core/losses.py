@@ -81,9 +81,11 @@ def critic_loss(
         bootstrap = (gamma ** bootstrap_exp) * (1.0 - done.unsqueeze(-1)) * q_next
         target = r + bootstrap
 
-    # E-head ensemble: sum TD MSE over all heads (num_critics=2 -> classic twin-Q).
+    # E-head ensemble: sum TD MSE over all heads, normalized by E/2 so the
+    # E=2 twin-Q baseline (q1 + q2) is unchanged and the loss / grad-clip scale
+    # stays comparable across different num_critics.
     qs = critic(x, a)
-    return sum(F.mse_loss(q, target) for q in qs)
+    return (2.0 / len(qs)) * sum(F.mse_loss(q, target) for q in qs)
 
 
 def actor_loss(
@@ -98,10 +100,18 @@ def actor_loss(
     BC term is the per-sample squared distance summed across action dims, then
     averaged over the batch — matching the paper's β-scaling convention. This
     differs from mean-MSE by a factor of C*D_flat.
+
+    Actor objective: the classic twin-Q baseline (``num_critics == 2``) keeps
+    the TD3 min over both heads. For REDQ ensembles (``num_critics > 2``) we use
+    the mean over all ``E`` heads (standard REDQ/RLPD actor update), since the
+    min over all ``E`` heads grows increasingly pessimistic with ``E``.
     """
     x = batch["state_vec"]
     ref = batch["ref_chunk_flat"]
     mu, _ = actor.forward(x, ref, training=True)
-    q = critic.min_q(x, mu)
+    if getattr(critic, "num_critics", 2) > 2:
+        q = critic.mean_q(x, mu)
+    else:
+        q = critic.min_q(x, mu)
     bc_reg = ((mu - ref) ** 2).sum(dim=-1).mean()
     return -q.mean() + beta * bc_reg
