@@ -259,31 +259,52 @@ def load_ac_metadata(ac_ckpt_path: str, metrics_path: str | None) -> tuple[dict,
 
 
 def infer_critic_architecture(critic_state_dict: dict) -> dict:
-    """Infer TwinCritic construction kwargs from q1 sub-network."""
-    q1_keys = {k.removeprefix("q1."): v for k, v in critic_state_dict.items() if k.startswith("q1.")}
-    if "net.input_proj.weight" in q1_keys:
-        hidden_dim = q1_keys["net.input_proj.weight"].shape[0]
+    """Infer TwinCritic construction kwargs from the first Q head.
+
+    Accepts both the legacy ``q1.``/``q2.`` keys and the REDQ ``qs.0.``/``qs.1.``
+    ModuleList keys, and infers the ensemble size ``num_critics``.
+    """
+    if any(k.startswith("qs.0.") for k in critic_state_dict):
+        head_prefix = "qs.0."
+    elif any(k.startswith("q1.") for k in critic_state_dict):
+        head_prefix = "q1."
+    else:
+        raise ValueError("critic_state_dict has no q1./qs.0. head keys to infer architecture from")
+
+    num_critics = 0
+    for k in critic_state_dict:
+        if k.startswith("qs."):
+            idx = k[len("qs."):].split(".", 1)[0]
+            if idx.isdigit():
+                num_critics = max(num_critics, int(idx) + 1)
+    if num_critics == 0:
+        num_critics = 2  # legacy q1./q2. twin-Q
+
+    q_keys = {k.removeprefix(head_prefix): v for k, v in critic_state_dict.items() if k.startswith(head_prefix)}
+    if "net.input_proj.weight" in q_keys:
+        hidden_dim = q_keys["net.input_proj.weight"].shape[0]
         block_indices = {
             int(k.split(".")[2])
-            for k in q1_keys
+            for k in q_keys
             if k.startswith("net.blocks.") and k.endswith(".0.weight")
         }
-        layer_norm = any(k.startswith("net.blocks.") and k.endswith(".1.weight") for k in q1_keys)
+        layer_norm = any(k.startswith("net.blocks.") and k.endswith(".1.weight") for k in q_keys)
         return {
             "hidden_dim": hidden_dim,
             "num_layers": len(block_indices),
             "activation": "relu",
             "layer_norm": layer_norm,
             "residual": True,
+            "num_critics": num_critics,
         }
     linear_keys = sorted(
-        k for k, v in q1_keys.items()
+        k for k, v in q_keys.items()
         if k.startswith("net.") and k.endswith(".weight") and v.ndim == 2
     )
-    hidden_dim = q1_keys[linear_keys[0]].shape[0]
+    hidden_dim = q_keys[linear_keys[0]].shape[0]
     layer_norm = any(
         k.startswith("net.") and k.endswith(".weight") and v.ndim == 1
-        for k, v in q1_keys.items()
+        for k, v in q_keys.items()
     )
     return {
         "hidden_dim": hidden_dim,
@@ -291,7 +312,13 @@ def infer_critic_architecture(critic_state_dict: dict) -> dict:
         "activation": "relu",
         "layer_norm": layer_norm,
         "residual": False,
+        "num_critics": num_critics,
     }
+
+
+_CRITIC_ARCH_KEYS = (
+    "hidden_dim", "num_layers", "activation", "layer_norm", "residual", "num_critics",
+)
 
 
 def load_critic_from_ckpt(ac_ckpt: dict, config, state_dim: int, chunk_dim: int, device: str):
@@ -305,6 +332,9 @@ def load_critic_from_ckpt(ac_ckpt: dict, config, state_dim: int, chunk_dim: int,
         arch["activation"] = getattr(config.critic, "activation", arch["activation"])
         arch["layer_norm"] = getattr(config.critic, "layer_norm", arch["layer_norm"])
         arch["residual"] = getattr(config.critic, "residual", arch["residual"])
+    # Checkpoint metadata stores the full CriticConfig (incl. lr and
+    # redq_sample_ratio); keep only the kwargs TwinCritic.__init__ accepts.
+    arch = {k: v for k, v in arch.items() if k in _CRITIC_ARCH_KEYS}
     critic = TwinCritic(state_dim=state_dim, chunk_dim=chunk_dim, **arch)
     critic.load_state_dict(ac_ckpt["critic_state_dict"])
     return critic.to(device).eval()
