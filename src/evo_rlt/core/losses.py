@@ -33,12 +33,22 @@ def critic_loss(
     batch: dict[str, torch.Tensor],
     gamma: float,
     C: int,
+    target_actor: ChunkActor | None = None,
+    num_sample: int | None = None,
     target_q_clip: float | None = 100.0,
 ) -> torch.Tensor:
     """TD3-style chunk-level TD loss with correct truncated-chunk handling.
 
     Uses actual_steps to compute the correct bootstrap exponent gamma^k
     instead of always using gamma^C.
+
+    Args:
+        target_actor: opt-in soft-updated target actor. If None, bootstrap on the
+            online actor's deterministic mean (Evo-RLT baseline); if given, sample
+            the next action from it (standard TD3 target policy).
+        num_sample: REDQ target subset size. If None or >= number of heads, take
+            the min over all target heads (baseline); else min over a random
+            num_sample-subset.
     """
     x = batch["state_vec"]
     a = batch["exec_chunk_flat"]
@@ -49,10 +59,16 @@ def critic_loss(
     actual_steps = batch.get("actual_steps")
 
     with torch.no_grad():
-        # Use deterministic mean for target action (TD3-style), clamped to [-1,1]
-        mu_next, _ = actor.forward(x_next, ref_next)
+        # Use deterministic mean for target action (TD3-style), clamped to [-1,1].
+        # Opt-in target actor: sample the bootstrap action from it when present.
+        act_for_target = target_actor if target_actor is not None else actor
+        mu_next, _ = act_for_target.forward(x_next, ref_next)
         mu_next = mu_next.clamp(-1.0, 1.0)
-        q_next = target_critic.min_q(x_next, mu_next)
+        # REDQ target subset-min: min over a random |Z|-subset of target heads.
+        if num_sample is not None and num_sample < target_critic.num_critics:
+            q_next = target_critic.min_q_subset(x_next, mu_next, num_sample)
+        else:
+            q_next = target_critic.min_q(x_next, mu_next)
         if target_q_clip is not None and target_q_clip > 0:
             q_next = q_next.clamp(-target_q_clip, target_q_clip)
         r = discounted_chunk_return(reward_seq, gamma, actual_steps)
@@ -65,8 +81,11 @@ def critic_loss(
         bootstrap = (gamma ** bootstrap_exp) * (1.0 - done.unsqueeze(-1)) * q_next
         target = r + bootstrap
 
-    q1, q2 = critic(x, a)
-    return F.mse_loss(q1, target) + F.mse_loss(q2, target)
+    # E-head ensemble: sum TD MSE over all heads, normalized by E/2 so the
+    # E=2 twin-Q baseline (q1 + q2) is unchanged and the loss / grad-clip scale
+    # stays comparable across different num_critics.
+    qs = critic(x, a)
+    return (2.0 / len(qs)) * sum(F.mse_loss(q, target) for q in qs)
 
 
 def actor_loss(
@@ -81,10 +100,18 @@ def actor_loss(
     BC term is the per-sample squared distance summed across action dims, then
     averaged over the batch — matching the paper's β-scaling convention. This
     differs from mean-MSE by a factor of C*D_flat.
+
+    Actor objective: the classic twin-Q baseline (``num_critics == 2``) keeps
+    the TD3 min over both heads. For REDQ ensembles (``num_critics > 2``) we use
+    the mean over all ``E`` heads (standard REDQ/RLPD actor update), since the
+    min over all ``E`` heads grows increasingly pessimistic with ``E``.
     """
     x = batch["state_vec"]
     ref = batch["ref_chunk_flat"]
     mu, _ = actor.forward(x, ref, training=True)
-    q = critic.min_q(x, mu)
+    if getattr(critic, "num_critics", 2) > 2:
+        q = critic.mean_q(x, mu)
+    else:
+        q = critic.min_q(x, mu)
     bc_reg = ((mu - ref) ** 2).sum(dim=-1).mean()
     return -q.mean() + beta * bc_reg

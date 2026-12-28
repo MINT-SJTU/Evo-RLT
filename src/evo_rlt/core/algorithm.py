@@ -4,6 +4,7 @@ import copy
 
 import torch
 
+from evo_rlt.core.actor import ChunkActor
 from evo_rlt.core.config import RLTConfig
 from evo_rlt.core.critic import TwinCritic
 from evo_rlt.core.losses import actor_loss, critic_loss
@@ -36,11 +37,27 @@ class RLTAlgorithm:
             activation=config.critic.activation,
             layer_norm=config.critic.layer_norm,
             residual=config.critic.residual,
+            num_critics=config.critic.num_critics,
         )
 
         self.target_critic = copy.deepcopy(self.critic)
         for p in self.target_critic.parameters():
             p.requires_grad = False
+
+        # Opt-in target actor (TD3-style). Default None keeps the Evo-RLT
+        # baseline (online actor bootstrap).
+        self.target_actor: ChunkActor | None = None
+        if config.training.use_target_actor:
+            self.target_actor = copy.deepcopy(self.policy.actor)
+            for p in self.target_actor.parameters():
+                p.requires_grad = False
+
+    def _redq_num_sample(self) -> int | None:
+        """REDQ target subset size. ratio >= 1.0 -> None (min over all heads)."""
+        ratio = self.config.critic.redq_sample_ratio
+        if ratio >= 1.0:
+            return None
+        return max(2, int(self.config.critic.num_critics * ratio))
 
     # ------------------------------------------------------------------
     # Training update helpers
@@ -55,7 +72,11 @@ class RLTAlgorithm:
         grad_clip: float = 1.0,
     ) -> float:
         """Single critic gradient step with gradient clipping."""
-        loss = critic_loss(self.critic, self.target_critic, self.policy.actor, batch, gamma, C)
+        loss = critic_loss(
+            self.critic, self.target_critic, self.policy.actor, batch, gamma, C,
+            target_actor=self.target_actor,
+            num_sample=self._redq_num_sample(),
+        )
         critic_optimizer.zero_grad()
         loss.backward()
         if grad_clip > 0:
@@ -80,8 +101,10 @@ class RLTAlgorithm:
         return loss.item()
 
     def soft_update_target(self, tau: float) -> None:
-        """Polyak-average online critic into target critic."""
+        """Polyak-average online critic into target critic (and target actor if present)."""
         soft_update(self.target_critic, self.critic, tau)
+        if self.target_actor is not None:
+            soft_update(self.target_actor, self.policy.actor, tau)
 
     # ------------------------------------------------------------------
     # RL Token full model helpers (for demo adaptation)
@@ -124,19 +147,25 @@ class RLTAlgorithm:
         self.policy.to(device)
         self.critic.to(device)
         self.target_critic.to(device)
+        if self.target_actor is not None:
+            self.target_actor.to(device)
         return self
 
     def train(self) -> None:
-        """Set all sub-modules to training mode."""
+        """Set online modules to train mode; target networks stay in eval (TD3 convention)."""
         self.policy.train()
         self.critic.train()
-        self.target_critic.train()
+        self.target_critic.eval()
+        if self.target_actor is not None:
+            self.target_actor.eval()
 
     def eval(self) -> None:
         """Set all sub-modules to eval mode."""
         self.policy.eval()
         self.critic.eval()
         self.target_critic.eval()
+        if self.target_actor is not None:
+            self.target_actor.eval()
 
     def parameters(self):
         """Iterate over all trainable parameters (policy + critic)."""

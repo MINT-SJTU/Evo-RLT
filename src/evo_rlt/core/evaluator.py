@@ -164,6 +164,8 @@ def evaluate_offline(
             td_err = critic_loss(
                 algorithm.critic, algorithm.target_critic, policy.actor,
                 batch_on_device, config.training.gamma, config.chunk_length,
+                target_actor=algorithm.target_actor,
+                num_sample=algorithm._redq_num_sample(),
             )
             total_td_error += td_err.item()
 
